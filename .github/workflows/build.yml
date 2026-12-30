@@ -1,0 +1,404 @@
+name: SunFreeze
+'on':
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore embedded SunFreeze project in a fresh checkout
+        shell: python
+        run: |
+          from pathlib import Path
+          wf=Path('.github/workflows/build.yml')
+          if not Path('build.gradle').exists():
+              files={}
+              for line in wf.read_text(encoding='utf-8').splitlines():
+                  if line.startswith('#@file '):
+                      name=line[7:]
+                      assert name not in files and not Path(name).is_absolute() and '..' not in Path(name).parts
+                      files[name]=[]
+                  elif line.startswith('#|'):
+                      files[name].append(line[2:])
+              assert len(files)==31 and 'build.gradle' in files
+              for name,lines in files.items():
+                  path=Path(name)
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  if path.exists() and name in ('README.md','.gitignore'):
+                      continue
+                  with path.open('x',encoding='utf-8') as stream:
+                      stream.write(chr(10).join(lines))
+              print('Project files restored:',len(files))
+      - name: Generate textures and map, check resources and NBT
+        run: |
+          python -m pip install -r requirements.txt
+          python tools/generate_assets.py
+          python tools/make_world.py
+          python tools/check.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - name: Create Gradle Wrapper separately from Forge
+        run: |
+          scratch=$(mktemp -d)
+          echo "rootProject.name='bootstrap'" > "$scratch/settings.gradle"
+          gradle -p "$scratch" wrapper --gradle-version 8.8 --distribution-type bin --no-daemon
+          mkdir -p gradle/wrapper
+          cp "$scratch"/gradle/wrapper/gradle-wrapper.* gradle/wrapper/
+          cp "$scratch"/gradlew "$scratch"/gradlew.bat .
+          chmod +x gradlew
+      - name: Package sources before Java compilation
+        run: python tools/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SunFreeze-Source
+          path: dist/sunfreeze-forge-1.20.1.zip
+          if-no-files-found: error
+      - name: Compile Forge 47.4.32
+        run: ./gradlew build --no-daemon --stacktrace
+      - name: Verify JAR and create playable bundle
+        run: python tools/package.py --play
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SunFreeze-Play
+          path: release/*
+          if-no-files-found: error
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SunFreeze-Play
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          fail_on_unmatched_files: true
+
+# SunFreeze source payload. Keep all the commented lines when copying.
+#@file docs/build.uml
+#|@startuml
+#|title SunFreeze — Forge 1.20.1 / Java 17
+#|skinparam componentStyle rectangle
+#|package "GitHub Actions" {
+#|  [Pillow] --> [PNG + preview]
+#|  [make_world.py] --> [Anvil / NBT]
+#|  [make_world.py] --> [layout.bin]
+#|  [Проверки и ZIP] --> [ForgeGradle / JAR]
+#|}
+#|package "Сервер" {
+#|  [layout.bin] --> [Arena] : build / reset
+#|  [Anvil / NBT] --> [SavedData] : initial state
+#|  [Balance] --> [SunFreezeMod]
+#|  [SunFreezeMod] --> [Экономика / колесо]
+#|  [Экономика / колесо] --> [SavedData]
+#|  [SunFreezeMod] --> [Events] : Солнце, торговец, вспышки
+#|  [Events] --> [SavedData]
+#|  [SunFreezeMod] --> [Arena] : постройки, финал
+#|  [SunFreezeMod] --> [Sync] : snapshot
+#|}
+#|package "Dist.CLIENT" {
+#|  [Sync] --> [ClientView] : SimpleChannel S2C
+#|  [ClientView] --> [Магазин / HUD]
+#|  [Магазин / HUD] --> [SunFreezeMod] : vanilla commands / ПКМ
+#|}
+#|@enduml
+#|
+#@file settings.gradle
+#|pluginManagement { repositories { maven { url='https://maven.minecraftforge.net' }; gradlePluginPortal(); mavenCentral() } }
+#|rootProject.name='sunfreeze'
+#|
+#@file gradle.properties
+#|org.gradle.jvmargs=-Xmx3G
+#|org.gradle.daemon=false
+#|
+#@file build.gradle
+#|plugins {
+#| id 'java'
+#| id 'net.minecraftforge.gradle' version '[6.0,6.2)'
+#|}
+#|group='com.sunfreeze.mod'
+#|version='1.0.0'
+#|java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+#|minecraft {
+#| mappings channel:'official', version:'1.20.1'
+#| runs {
+#|  configureEach {
+#|   workingDirectory project.file('run')
+#|   mods { sunfreeze { source sourceSets.main } }
+#|  }
+#|  client {}
+#|  server { args '--nogui' }
+#| }
+#|}
+#|dependencies { minecraft 'net.minecraftforge:forge:1.20.1-47.4.32' }
+#|tasks.withType(JavaCompile).configureEach { options.encoding='UTF-8' }
+#|jar.finalizedBy('reobfJar')
+#|
+#@file src/main/resources/META-INF/mods.toml
+#|modLoader="javafml"
+#|loaderVersion="[47,)"
+#|license="All Rights Reserved"
+#|[[mods]]
+#|modId="sunfreeze"
+#|version="1.0.0"
+#|displayName="Потуши Солнце!"
+#|description="Co-op cooling challenge"
+#|[[dependencies.sunfreeze]]
+#|modId="forge"
+#|mandatory=true
+#|versionRange="[47.4.32,48)"
+#|ordering="NONE"
+#|side="BOTH"
+#|[[dependencies.sunfreeze]]
+#|modId="minecraft"
+#|mandatory=true
+#|versionRange="[1.20.1,1.20.2)"
+#|ordering="NONE"
+#|side="BOTH"
+#|
+#@file src/main/resources/pack.mcmeta
+#|{"pack":{"pack_format":15,"description":"SunFreeze"}}
+#@file src/main/resources/assets/sunfreeze/lang/ru_ru.json
+#|{
+#|  "item.sunfreeze.spit": "Плевок",
+#|  "item.sunfreeze.snow": "Морозильник",
+#|  "item.sunfreeze.bucket": "Ведро",
+#|  "item.sunfreeze.pistol": "Водяной пистолет",
+#|  "item.sunfreeze.hose": "Пожарный шланг",
+#|  "item.sunfreeze.minigun": "Водяной миниган",
+#|  "item.sunfreeze.hail": "Снежный пулемёт",
+#|  "item.sunfreeze.bazooka": "Ледяная базука",
+#|  "item.sunfreeze.tide": "Трезубец прилива",
+#|  "item.sunfreeze.prism": "Лазер из сосулек"
+#|}
+#@file src/main/resources/assets/sunfreeze/lang/en_us.json
+#|{
+#|  "item.sunfreeze.spit": "Spit",
+#|  "item.sunfreeze.snow": "Freezer",
+#|  "item.sunfreeze.bucket": "Bucket",
+#|  "item.sunfreeze.pistol": "Water pistol",
+#|  "item.sunfreeze.hose": "Fire hose",
+#|  "item.sunfreeze.minigun": "Water minigun",
+#|  "item.sunfreeze.hail": "Snow machine gun",
+#|  "item.sunfreeze.bazooka": "Ice bazooka",
+#|  "item.sunfreeze.tide": "Tidal trident",
+#|  "item.sunfreeze.prism": "Icicle laser"
+#|}
+#@file src/main/resources/assets/sunfreeze/models/item/spit.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/spit"}}
+#@file src/main/resources/assets/sunfreeze/models/item/snow.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/snow"}}
+#@file src/main/resources/assets/sunfreeze/models/item/bucket.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/bucket"}}
+#@file src/main/resources/assets/sunfreeze/models/item/pistol.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/pistol"}}
+#@file src/main/resources/assets/sunfreeze/models/item/hose.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/hose"}}
+#@file src/main/resources/assets/sunfreeze/models/item/minigun.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/minigun"}}
+#@file src/main/resources/assets/sunfreeze/models/item/hail.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/hail"}}
+#@file src/main/resources/assets/sunfreeze/models/item/bazooka.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/bazooka"}}
+#@file src/main/resources/assets/sunfreeze/models/item/tide.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/tide"}}
+#@file src/main/resources/assets/sunfreeze/models/item/prism.json
+#|{"parent":"minecraft:item/handheld","textures":{"layer0":"sunfreeze:item/prism"}}
+#@file tools/check.py
+#|from pathlib import Path
+#|import io, json, struct, tomllib, zlib
+#|import yaml
+#|from PIL import Image
+#|import nbtlib
+#|
+#|root=Path('src/main/resources')
+#|assets=root/'assets/sunfreeze'
+#|for f in [*root.rglob('*.json'),root/'pack.mcmeta']:
+#|    json.loads(f.read_text('utf8'))
+#|assert tomllib.loads((root/'META-INF/mods.toml').read_text('utf8'))['mods'][0]['modId']=='sunfreeze'
+#|w=yaml.load(Path('.github/workflows/build.yml').read_text('utf8'),Loader=yaml.BaseLoader)
+#|assert 'main' in w['on']['push']['branches'] and 'build' in w['jobs'] and 'release' in w['jobs']
+#|models=list((assets/'models/item').glob('*.json'));assert len(models)==10
+#|for f in models:
+#|    t=json.loads(f.read_text('utf8'))['textures']['layer0'];assert t=='sunfreeze:item/'+f.stem
+#|    for lang in ('en_us','ru_ru'):
+#|        assert 'item.sunfreeze.'+f.stem in json.loads((assets/'lang'/(lang+'.json')).read_text('utf8'))
+#|    with Image.open(assets/'textures/item'/(f.stem+'.png')) as im:
+#|        assert im.size==(32,32) and im.mode=='RGBA' and len(set(im.getdata()))>12
+#|with Image.open('docs/assets_preview.png') as preview:
+#|    assert preview.size==(800,340);preview.verify()
+#|layout=(root/'data/sunfreeze/layout.bin').read_bytes();b=io.BytesIO(layout)
+#|def u16():return struct.unpack('>H',b.read(2))[0]
+#|names=[b.read(u16()).decode('ascii') for _ in range(u16())]
+#|n=struct.unpack('>I',b.read(4))[0];assert n>18000
+#|expected={}
+#|for x,y,z,i in struct.iter_unpack('>bbbB',b.read()):
+#|    assert -48<=x<48 and -48<=z<48 and 61<=y<=116
+#|    expected[x,y,z]='minecraft:'+names[i]
+#|assert len(expected)==n and expected[0,64,0]=='minecraft:water'
+#|base=Path('SunFreeze_Map')
+#|level=nbtlib.load(base/'level.dat',gzipped=True)['Data'];assert level['DataVersion']==3465
+#|assert nbtlib.load(base/'data/sunfreeze.dat',gzipped=True)['data']['game']['heat']==100000
+#|files=list((base/'region').glob('*.mca'));assert len(files)==4
+#|seen=set()
+#|for f in files:
+#|    rx,rz=map(int,f.name.split('.')[1:3]);raw=f.read_bytes();assert len(raw)%4096==0
+#|    used={0,1}
+#|    for i in range(1024):
+#|        loc=struct.unpack_from('>I',raw,4*i)[0]
+#|        if loc==0:continue
+#|        first=loc>>8;count=loc&255;span=set(range(first,first+count));assert count and not span.intersection(used)
+#|        used|=span;pos=first*4096
+#|        size,typ=struct.unpack_from('>IB',raw,pos);assert typ==2 and size+4<=count*4096 and pos+size+4<=len(raw)
+#|        blob=zlib.decompress(raw[pos+5:pos+4+size]);c=nbtlib.File.parse(io.BytesIO(blob))
+#|        cx,cz=rx*32+i%32,rz*32+i//32
+#|        assert c['xPos']==cx and c['zPos']==cz and c['Status']=='minecraft:full' and c['DataVersion']==3465
+#|        assert len(c['sections'])==24;seen.add((cx,cz))
+#|        for section in c['sections']:
+#|            sy=int(section['Y']);bs=section['block_states'];palette=bs['palette'];bits=max(4,(len(palette)-1).bit_length());per=64//bits
+#|            if len(palette)>1:assert len(bs['data'])==(4096+per-1)//per
+#|            if not (3<=sy<=7):continue
+#|            for index in range(4096):
+#|                pt=(16*cx+index%16,16*sy+index//256,16*cz+(index//16)%16)
+#|                if pt not in expected:continue
+#|                value=(int(bs['data'][index//per])>>(index%per*bits))&((1<<bits)-1) if len(palette)>1 else 0
+#|                assert palette[value]['Name']==expected.pop(pt),pt
+#|assert not expected and seen=={(x,z) for x in range(-3,3) for z in range(-3,3)}
+#|print('Checked 10 textures, 36 chunks and',n,'layout entries. No game runtime test.')
+#|
+#@file tools/generate_assets.py
+#|from PIL import Image,ImageDraw
+#|from pathlib import Path
+#|import random
+#|root=Path(__file__).resolve().parents[1]
+#|a=root/'src/main/resources/assets/sunfreeze/textures/item'
+#|a.mkdir(parents=True,exist_ok=True)
+#|sheet=Image.new('RGB',(800,340),'#103F70');panel=ImageDraw.Draw(sheet)
+#|r=random.Random(42)
+#|for i,k in enumerate(["spit","snow","bucket","pistol","hose","minigun","hail","bazooka","tide","prism"]):
+#|    im=Image.new('RGBA',(32,32));d=ImageDraw.Draw(im)
+#|    c,t,w,s,b=('#4D79FF' if i in (6,9) else '#8FE2FF' if i==7 else '#2FA8A2'),('#D94CE8' if i in (6,9) else '#E87A24'),'#EFF8FF','#455778','#3AC8FF'
+#|    def box(x,y,u,v,color):d.rectangle((x,y,u,v),color)
+#|    def ball(x,y,n,color):d.ellipse((x-n,y-n,x+n,y+n),color)
+#|    if i==0:
+#|        d.polygon([(5,14),(24,3),(19,22),(10,25)],b);ball(12,18,8,b);ball(9,16,2,w);ball(24,23,2,b)
+#|    elif i==1:
+#|        ball(15,16,12,'#8FE2FF');ball(14,14,10,w)
+#|        for x,y in [(7,12),(16,19),(19,9),(10,18),(21,15)]:box(x,y,x+2,y+1,'#B6DBFF')
+#|    elif i==2:
+#|        d.arc((5,3,26,23),180,360,s,3);d.polygon([(4,10),(27,10),(23,27),(8,27)],'#7C8794');box(4,10,27,13,w);box(6,11,25,12,b);box(10,15,12,24,w);box(16,18,21,21,b)
+#|    elif i==8:
+#|        d.line((4,27,20,11),s,5);d.line((4,26,20,10),b,2)
+#|        for x,y in [(10,10),(16,15),(21,20)]:d.line((x,y,x+8,y-8),w,3)
+#|        d.line((10,10,21,20),t,3);ball(16,15,3,b)
+#|    else:
+#|        box(6,16,11,25,s);box(7,19,10,24,c);box(11,17,16,19,s);box(3,10,18,17,c);box(4,11,15,12,w);box(13,10,16,17,t)
+#|        if i==3:box(17,11,25,15,b);box(24,10,27,16,t);box(6,6,11,9,b)
+#|        if i==4:d.arc((3,13,22,28),0,180,t,4);box(16,10,26,17,s);box(25,9,28,18,t);ball(10,10,4,b)
+#|        if i in (5,6):
+#|            for y in (9,13,17):box(17,y,28,y+2,s if i==5 else w)
+#|            box(22,8,24,20,t);ball(12,19,5,s);ball(12,19,3,c);box(7,5,16,8,t if i==5 else w)
+#|        if i==7:box(2,7,28,18,c);box(4,8,25,10,w);box(3,6,6,19,s);box(24,5,28,20,'#4D79FF');box(10,13,19,16,b);box(13,3,18,6,s)
+#|        if i==9:
+#|            box(16,8,21,19,t);d.polygon([(19,9),(30,13),(19,18)],'#72F5FF');box(21,12,26,13,w)
+#|            for x in (5,9,13):box(x,5,x+1,10,w)
+#|    raw=im.copy()
+#|    def px(x,y):return raw.getpixel((x,y)) if 0<=x<32 and 0<=y<32 else (0,0,0,0)
+#|    for y in range(32):
+#|        for x in range(32):
+#|            p=px(x,y);q=[px(x+u,y+v) for u,v in [(0,-1),(-1,0),(0,1),(1,0)]]
+#|            if p[3]:
+#|                h=(30 if p!=q[0] or p!=q[1] else -37 if p!=q[2] or p!=q[3] else 0)+r.randint(-7,7)
+#|                im.putpixel((x,y),tuple(max(0,min(255,v+h)) for v in p[:3])+(255,))
+#|            elif any(v[3] for v in q):im.putpixel((x,y),(9,27,52,255))
+#|    im.save(a/(k+'.png'));x,y=160*(i%5),170*(i//5)
+#|    panel.rounded_rectangle((x+5,y+5,x+154,y+164),10,fill='#DDF1FF');big=im.resize((128,128),Image.Resampling.NEAREST);sheet.paste(big,(x+16,y+9),big);panel.text((x+15,y+141),k.upper(),fill='#103F70')
+#|(root/'docs').mkdir(exist_ok=True);sheet.save(root/'docs/assets_preview.png')
+#|
+#@file src/main/java/com/sunfreeze/mod/SunFreezeMod.java
+#|package com.sunfreeze.mod;
+#|import net.minecraft.commands.Commands;
+#|import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+#|import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+#|import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
+#|import com.mojang.brigadier.arguments.IntegerArgumentType;
+#|import net.minecraft.core.BlockPos;
+#|import net.minecraft.core.particles.ParticleTypes;
+#|import net.minecraft.nbt.CompoundTag;
+#|import net.minecraft.network.chat.*;
+#|import net.minecraft.server.level.*;
+#|import net.minecraft.world.*;
+#|import net.minecraft.world.entity.player.Player;
+#|import net.minecraft.world.item.*;
+#|import net.minecraft.world.level.Level;
+#|import net.minecraft.world.level.saveddata.SavedData;
+#|import net.minecraft.world.phys.Vec3;
+#|import net.minecraftforge.common.MinecraftForge;
+#|import net.minecraftforge.event.*;
+#|import net.minecraftforge.eventbus.api.SubscribeEvent;
+#|import net.minecraftforge.fml.common.Mod;
+#|import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
+#|import net.minecraftforge.registries.*;
+#|import java.util.*;
+#|import static net.minecraft.world.level.block.Blocks.*;
+#|import net.minecraft.world.level.block.Block;
+#|@Mod("sunfreeze")
+#|public class SunFreezeMod {
+#| static final String[] names={"Плевок","Морозильник","Ведро","Водяной пистолет","Пожарный шланг","Водяной миниган","Снежный пулемёт","Ледяная базука","Трезубец прилива","Лазер из сосулек"};
+#| static final DeferredRegister<Item> ITEMS=DeferredRegister.create(ForgeRegistries.ITEMS,"sunfreeze");
+#| static final String[] keys={"spit","snow","bucket","pistol","hose","minigun","hail","bazooka","tide","prism"};
+#| static final List<RegistryObject<Item>> guns=new ArrayList<>();
+#| static int[] price={0,100,400,2000,8000,30000,100000,350000,1200000,4000000},lock={0,0,0,5,10,21,26,38,59,71},dmg={15,16,25,7,5,4,18,168,328,28},cap={0,26,16,60,128,180,70,16,13,140},rate={13,14,16,5,3,2,5,29,52,3},fast={10,9,12,3,2,1,3,24,43,2},cost={2,5,25,200,300,1000,4000,15000,50000,50000};
+#| static final int[][] bp={{100,5000},{200},{500,20000,750000},{1500},{8000,1500000},{1000000}};
+#| public SunFreezeMod(){Sync.register();MinecraftForge.EVENT_BUS.addListener(Balance::load);for(int i=0;i<10;i++){final int n=i;guns.add(ITEMS.register(keys[i],()->new Gun(n)));}ITEMS.register(FMLJavaModLoadingContext.get().getModEventBus());MinecraftForge.EVENT_BUS.register(this);}
+#| static class Game extends SavedData {
+#|  CompoundTag t=new CompoundTag();
+#|  static Game read(CompoundTag n){Game g=new Game();g.t=n.getCompound("game");return g;}
+#|  public CompoundTag save(CompoundTag n){n.put("game",t);return n;}
+#|  int v(String k){return t.getInt(k);}
+#|  void put(String k,int n){t.putInt(k,n);setDirty();}
+#|  void pay(long n){t.putLong("cash",Math.min(999999999999L,t.getLong("cash")+n));setDirty();}
+#|  boolean buy(int n){if(t.getLong("cash")<n)return false;pay(-n);return true;}
+#|  int pct(){return (100000-v("heat"))/1050;}
+#|  int max(int i){return cap[i]*(2+v("m"+i))/2;}
+#|  void hit(int power){if(v("heat")<=5000)return;pay(Math.round(power*Math.pow(1.13,pct())*(v("ice")>0?1.5:1)));put("heat",Math.max(5000,v("heat")-power));}
+#| }
+#| static Game game(ServerLevel l){return l.getDataStorage().computeIfAbsent(Game::read,Game::new,"sunfreeze");}
+#| static boolean near(ServerPlayer p){return p.level().dimension()==Level.OVERWORLD&&p.distanceToSqr(.5,65,.5)<3600&&!p.isSpectator();}
+#| static class Gun extends Item {
+#|  final int i;
+#|  Gun(int n){super(new Item.Properties().stacksTo(1));i=n;}
+#|  public int getUseDuration(ItemStack s){return 72000;}
+#|  public InteractionResultHolder<ItemStack> use(Level l,Player p,InteractionHand h){p.startUsingItem(h);return InteractionResultHolder.consume(p.getItemInHand(h));}
+#|  public void onUseTick(Level w,net.minecraft.world.entity.LivingEntity e,ItemStack s,int remaining){
+#|   if(!(e instanceof ServerPlayer p)||!near(p))return;
+#|   ServerLevel l=p.serverLevel();Game g=game(l);if(g.v("heat")<=5000||g.v("own"+i)==0||g.v("building")!=0)return;
+#|   CompoundTag a=s.getOrCreateTag();int used=72000-remaining;
+#|   if(i>0&&p.getLookAngle().y<-.4&&lake(p.getX()/1.35,p.getZ()/1.25)&&Math.abs(p.getY()-65)<4){if(used>=(g.v("b3")>0?5:20)){a.putInt("ammo",g.max(i));p.stopUsingItem();}return;}
+#|   int cd=g.v("r"+i)>0?fast[i]:rate[i];if(i==6&&g.v("s6")>0&&used>40)cd=Math.max(1,cd/2);
+#|   if(p.getCooldowns().isOnCooldown(this))return;
+#|   if(i>0&&g.v("free")==0&&g.v("b5")==0){if(a.getInt("ammo")<1){if(used%20==0)p.displayClientMessage(Component.literal("§bК озеру • смотрите вниз и держите ПКМ"),true);return;}a.putInt("ammo",a.getInt("ammo")-1);}
+#|   p.getCooldowns().addCooldown(this,cd);
+#|   Vec3 eye=p.getEyePosition(),dir=p.getLookAngle(),to=new Vec3(.5,106
